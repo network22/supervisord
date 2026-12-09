@@ -1,46 +1,116 @@
----
 name: Release Binaries
 
 on:
   push:
     tags:
-      - '*'
+      - 'v*' # Triggers on release tags like v1.0.0, v0.1-beta, etc.
+  workflow_dispatch:
+
+permissions:
+  contents: write # Required to upload assets to GitHub Releases
 
 jobs:
-
-  goreleaser:
+  build-and-release:
+    name: Build and Upload Binaries
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          # Linux builds
+          - goos: linux
+            goarch: amd64
+            output_name: supervisord_linux_amd64
+          - goos: linux
+            goarch: arm
+            output_name: supervisord_linux_arm
+          - goos: linux
+            goarch: arm
+            goarm: "5"
+            output_name: supervisord_linux_armv5
+          - goos: linux
+            goarch: arm
+            goarm: "6"
+            output_name: supervisord_linux_armv6
+          - goos: linux
+            goarch: arm
+            goarm: "7"
+            output_name: supervisord_linux_armv7
+          - goos: linux
+            goarch: arm64
+            output_name: supervisord_linux_arm64
+          - goos: linux
+            goarch: "386"
+            output_name: supervisord_linux_i386
+
+          # Windows builds
+          - goos: windows
+            goarch: amd64
+            output_name: supervisord_windows_amd64.exe
+          - goos: windows
+            goarch: "386"
+            output_name: supervisord_windows_i386.exe
+
+          # macOS builds (Intel + Apple Silicon)
+          - goos: darwin
+            goarch: amd64
+            output_name: supervisord_darwin_amd64
+          - goos: darwin
+            goarch: arm64
+            output_name: supervisord_darwin_arm64
+
+          # --- FreeBSD Targets ---
+          - goos: freebsd
+            goarch: amd64
+            output_name: supervisord_freebsd_amd64
+          - goos: freebsd
+            goarch: arm64
+            output_name: supervisord_freebsd_arm64
+          - goos: freebsd
+            goarch: arm
+            goarm: "5"
+            output_name: supervisord_freebsd_arm5
+          - goos: freebsd
+            goarch: arm
+            goarm: "6"
+            output_name: supervisord_freebsd_arm6                        
+          - goos: freebsd
+            goarch: arm
+            goarm: "7"
+            output_name: supervisord_freebsd_arm7
+
+          # --- AIX Targets ---
+          - goos: aix
+            goarch: ppc64
+            output_name: supervisord_aix_ppc64            
+
     steps:
-      - uses: actions/checkout@v3
-
-      - name: Install cross-compiler for linux/arm64
-        run: sudo apt-get update -q && sudo apt-get -y install gcc-aarch64-linux-gnu
-
-      - name: Install UPX
-        env:
-          UPXVER: "4.0.2"
-        run: |
-          if [[ ! -f "upx/${UPXVER}/upx" ]]; then
-            echo "Installing upx .."
-            curl -OL "https://github.com/upx/upx/releases/download/v${UPXVER}/upx-${UPXVER}-amd64_linux.tar.xz"
-            tar xvf "upx-${UPXVER}-amd64_linux.tar.xz"
-            mkdir -p upx
-            mv "upx-${UPXVER}-amd64_linux" "upx/${UPXVER}"
-            rm -f "upx-${UPXVER}-amd64_linux.tar.xz"
-          fi
-          export PATH="./upx/${UPXVER}/:${PATH}"
-          upx --version | grep -E '^upx'
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@v3
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: 1.18
+          go-version: '1.27'
 
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v4
-        with:
-          distribution: goreleaser
-          version: latest
-          args: release
+      - name: Create dist directory
+        run: |
+          mkdir -p dist
+      - name: Build Binary
         env:
-          GITHUB_TOKEN: ${{ secrets.GA_TOKEN }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: |
+          VERSION="${{ inputs.tag_name || github.ref_name }}"
+          COMMIT=$(git rev-parse --short HEAD)          
+          
+          go build -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
+            -o dist/${{ matrix.output_name }}
+
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        with:
+          files: dist/${{ matrix.output_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

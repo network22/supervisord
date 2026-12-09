@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net"
 	"net/http"
 	"net/url"
@@ -48,7 +47,7 @@ var emptyReader io.ReadCloser
 
 func init() {
 	var buf bytes.Buffer
-	emptyReader = ioutil.NopCloser(&buf)
+	emptyReader = io.NopCloser(bytes.NewReader(buf.Bytes()))
 }
 
 // NewXMLRPCClient creates XMLRPCClient object
@@ -111,6 +110,7 @@ func (r *XMLRPCClient) processResponse(resp *http.Response, processBody func(io.
 func (r *XMLRPCClient) postInetHTTP(method string, url string, data interface{}, processBody func(io.ReadCloser, error)) {
 	req, err := r.createHTTPRequest(method, url, data)
 	if err != nil {
+		processBody(emptyReader, err)
 		return
 	}
 
@@ -122,9 +122,7 @@ func (r *XMLRPCClient) postInetHTTP(method string, url string, data interface{},
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		if r.verbose {
-			fmt.Println("Fail to send request to supervisord:", err)
-		}
+		processBody(emptyReader, fmt.Errorf("Fail to send http request to supervisord: %s", err))
 		return
 	}
 	r.processResponse(resp, processBody)
@@ -140,35 +138,31 @@ func (r *XMLRPCClient) postUnixHTTP(method string, path string, data interface{}
 		conn, err = net.Dial("unix", path)
 	}
 	if err != nil {
-		if r.verbose {
-			fmt.Printf("Fail to connect unix socket path: %s\n", r.serverurl)
-		}
+		processBody(emptyReader, fmt.Errorf("Fail to connect unix socket path: %s. %s", r.serverurl, err))
 		return
 	}
 	defer conn.Close()
 
 	if r.timeout > 0 {
 		if err := conn.SetDeadline(time.Now().Add(r.timeout)); err != nil {
+			processBody(emptyReader, err)
 			return
 		}
 	}
 	req, err := r.createHTTPRequest(method, "/RPC2", data)
 
 	if err != nil {
+		processBody(emptyReader, fmt.Errorf("Fail to create http request. %s", err))
 		return
 	}
 	err = req.Write(conn)
 	if err != nil {
-		if r.verbose {
-			fmt.Printf("Fail to write to unix socket %s\n", r.serverurl)
-		}
+		processBody(emptyReader, fmt.Errorf("Fail to write to unix socket %s", r.serverurl))
 		return
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
 	if err != nil {
-		if r.verbose {
-			fmt.Printf("Fail to read response %s\n", err)
-		}
+		processBody(emptyReader, fmt.Errorf("Fail to read response %s", err))
 		return
 	}
 	r.processResponse(resp, processBody)
@@ -181,11 +175,12 @@ func (r *XMLRPCClient) post(method string, data interface{}, processBody func(io
 		fmt.Printf("Malform url:%s\n", myurl)
 		return
 	}
-	if myurl.Scheme == "http" || myurl.Scheme == "https" {
+	switch myurl.Scheme {
+	case "http", "https":
 		r.postInetHTTP(method, r.URL(), data, processBody)
-	} else if myurl.Scheme == "unix" {
+	case "unix":
 		r.postUnixHTTP(method, myurl.Path, data, processBody)
-	} else {
+	default:
 		fmt.Printf("Unsupported URL scheme:%s\n", myurl.Scheme)
 	}
 
@@ -234,14 +229,56 @@ func (r *XMLRPCClient) ChangeProcessState(change string, processName string) (re
 	return
 }
 
-// ChangeAllProcessState requests to change all supervised programs to same state( start/stop )
-func (r *XMLRPCClient) ChangeAllProcessState(change string) (reply AllProcessInfoReply, err error) {
-	if !(change == "start" || change == "stop") {
-		err = fmt.Errorf("Incorrect required state")
-		return
-	}
-	ins := struct{ Wait bool }{true}
-	r.post(fmt.Sprintf("supervisor.%sAllProcesses", change), &ins, func(body io.ReadCloser, procError error) {
+// StartProcessGroup start all the programs belong to the group
+func (r *XMLRPCClient) StartProcessGroup(group string, wait bool) (reply struct{ ProcessStatuses []types.ProcessStatus }, err error) {
+
+	ins := struct {
+		Value string
+		Wait  bool
+	}{group, wait}
+	r.post("supervisor.startProcessGroup", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+
+	return
+}
+
+// StopProcessGroup stop all the programs belong to the group
+func (r *XMLRPCClient) StopProcessGroup(group string, wait bool) (reply struct{ ProcessStatuses []types.ProcessStatus }, err error) {
+
+	ins := struct {
+		Value string
+		Wait  bool
+	}{group, wait}
+	r.post("supervisor.stopProcessGroup", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+
+	return
+}
+
+// StartAllProcess start all the processes managed by supervisord
+func (r *XMLRPCClient) StartAllProcess(wait bool) (reply struct{ ProcessStatuses []types.ProcessStatus }, err error) {
+	ins := struct{ Wait bool }{wait}
+	r.post("supervisor.startAllProcesses", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+// StopAllProcess stop all the processes managed by supervisord
+func (r *XMLRPCClient) StopAllProcess(wait bool) (reply struct{ ProcessStatuses []types.ProcessStatus }, err error) {
+	ins := struct{ Wait bool }{wait}
+	r.post("supervisor.stopAllProcesses", &ins, func(body io.ReadCloser, procError error) {
 		err = procError
 		if err == nil {
 			err = xml.DecodeClientResponse(body, &reply)
@@ -273,10 +310,10 @@ func (r *XMLRPCClient) ReloadConfig() (reply types.ReloadConfigResult, err error
 	reply.ChangedGroup = make([]string, 0)
 	reply.RemovedGroup = make([]string, 0)
 	i := 0
-	xmlProcMgr.AddSwitchTypeProcessor("methodResponse/params/param/value/array/data", func() {
+	xmlProcMgr.AddSwitchTypeProcessor("methodResponse/params/param/value/array/data/value/array/data/value", func() {
 		i++
 	})
-	xmlProcMgr.AddLeafProcessor("methodResponse/params/param/value/array/data/value", func(value string) {
+	xmlProcMgr.AddLeafProcessor("methodResponse/params/param/value/array/data/value/array/data/value/array", func(value string) {
 		switch i {
 		case 0:
 			reply.AddedGroup = append(reply.AddedGroup, value)
@@ -286,10 +323,20 @@ func (r *XMLRPCClient) ReloadConfig() (reply types.ReloadConfigResult, err error
 			reply.RemovedGroup = append(reply.RemovedGroup, value)
 		}
 	})
+	result := struct{ Value [][][]string }{}
 	r.post("supervisor.reloadConfig", &ins, func(body io.ReadCloser, procError error) {
 		err = procError
 		if err == nil {
-			xmlProcMgr.ProcessXML(body)
+			//xmlProcMgr.ProcessXML(body)
+			err = xml.DecodeClientResponse(body, &result)
+			if err == nil {
+				if len(result.Value) > 0 && len(result.Value[0]) == 3 {
+					reply.AddedGroup = result.Value[0][0]
+					reply.ChangedGroup = result.Value[0][1]
+					reply.RemovedGroup = result.Value[0][2]
+				}
+			}
+
 		}
 	})
 	return
@@ -308,15 +355,29 @@ func (r *XMLRPCClient) SignalProcess(signal string, name string) (reply types.Bo
 }
 
 // SignalAll requests to send signal to all the programs
-func (r *XMLRPCClient) SignalAll(signal string) (reply AllProcessInfoReply, err error) {
+func (r *XMLRPCClient) SignalAll(signal string) (reply struct{ ProcessStatuses []types.ProcessStatus }, err error) {
 	ins := struct{ Signal string }{signal}
-	r.post("supervisor.signalProcess", &ins, func(body io.ReadCloser, procError error) {
+	r.post("supervisor.signalAllProcesses", &ins, func(body io.ReadCloser, procError error) {
 		err = procError
 		if err == nil {
 			err = xml.DecodeClientResponse(body, &reply)
 		}
 	})
 
+	return
+}
+
+func (r *XMLRPCClient) SignalProcessGroup(name, signal string) (reply struct{ ProcessStatuses []types.ProcessStatus }, err error) {
+	ins := struct {
+		Name   string
+		Signal string
+	}{Name: name, Signal: signal}
+	r.post("supervisor.signalProcessGroup", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
 	return
 }
 
@@ -396,7 +457,7 @@ func (r *XMLRPCClient) StopProcess(process string, wait bool) (reply types.Boole
 }
 
 // StartAllProcesses Start all processes listed in the configuration file
-func (r *XMLRPCClient) StartAllProcesses(wait bool) (reply AllProcStatusInfoReply, err error) {
+func (r *XMLRPCClient) StartAllProcesses(wait bool) (reply AllProcessInfoReply, err error) {
 	ins := struct{ Wait bool }{wait}
 	r.post("supervisor.startAllProcesses", &ins, func(body io.ReadCloser, procError error) {
 		err = procError
@@ -408,9 +469,256 @@ func (r *XMLRPCClient) StartAllProcesses(wait bool) (reply AllProcStatusInfoRepl
 }
 
 // StopAllProcesses Stop all processes in the process list
-func (r *XMLRPCClient) StopAllProcesses(wait bool) (reply AllProcStatusInfoReply, err error) {
+func (r *XMLRPCClient) StopAllProcesses(wait bool) (reply AllProcessInfoReply, err error) {
 	ins := struct{ Wait bool }{wait}
 	r.post("supervisor.stopAllProcesses", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) ReadProcessStdoutLog(process string, offset int, length int) (reply struct{ LogData string }, err error) {
+	ins := struct {
+		Name   string
+		Offset int
+		Length int
+	}{
+		Name:   process,
+		Offset: offset,
+		Length: length,
+	}
+
+	r.post("supervisor.readProcessStdoutLog", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+
+			err = xml.DecodeClientResponse(body, &reply)
+			if reply.LogData == "<string></string>" {
+				reply.LogData = ""
+			}
+		}
+	})
+	return
+
+}
+
+func (r *XMLRPCClient) ReadProcessStderrLog(process string, offset int, length int) (reply struct{ LogData string }, err error) {
+	ins := struct {
+		Name   string
+		Offset int
+		Length int
+	}{
+		Name:   process,
+		Offset: offset,
+		Length: length,
+	}
+
+	r.post("supervisor.readProcessStderrLog", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+
+			err = xml.DecodeClientResponse(body, &reply)
+			if reply.LogData == "<string></string>" {
+				reply.LogData = ""
+			}
+		}
+	})
+	return
+
+}
+
+func (r *XMLRPCClient) TailProcessLog(process string, offset int, length int, logType string) (reply types.ProcessTailLog, err error) {
+	ins := struct {
+		Name   string
+		Offset int
+		Length int
+	}{
+		Name:   process,
+		Offset: offset,
+		Length: length,
+	}
+	operation := "supervisor.tailProcessStdoutLog"
+	if logType == "stderr" {
+		operation = "supervisor.tailProcessStderrLog"
+	}
+
+	r.post(operation, &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+
+			err = xml.DecodeClientResponse(body, &reply)
+			if reply.LogData == "<string></string>" {
+				reply.LogData = ""
+			}
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) SendProcessStdin(process string, text string) (reply types.BooleanReply, err error) {
+	ins := struct {
+		Name  string
+		Chars string
+	}{
+		Name:  process,
+		Chars: text,
+	}
+	r.post("supervisor.sendProcessStdin", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) ClearProcessLogs(process string) (reply types.BooleanReply, err error) {
+	ins := struct {
+		Name string
+	}{
+		Name: process,
+	}
+	r.post("supervisor.clearProcessLogs", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) ClearAllProcessLogs() (reply struct{ ProcessStatuses []types.ProcessStatus }, err error) {
+	ins := struct {
+	}{}
+	r.post("supervisor.clearAllProcessLogs", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) ReadAndClearLog(process string, offset int, length int, logType string) (reply types.ProcessTailLog, err error) {
+	ins := struct {
+		Name   string
+		Offset int
+		Length int
+	}{
+		Name:   process,
+		Offset: offset,
+		Length: length,
+	}
+	operation := "supervisor.readAndClearProcessStdoutLog"
+	if logType == "stderr" {
+		operation = "supervisor.readAndClearProcessStderrLog"
+	}
+
+	r.post(operation, &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) CreateForground(process string) (reply struct{ Id string }, err error) {
+	ins := struct{ Name string }{Name: process}
+
+	r.post("supervisor.createForground", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+
+		}
+
+	})
+	return
+}
+
+func (r *XMLRPCClient) GetForgroundStdout(process, id string) (reply struct{ LogData string }, err error) {
+	ins := struct{ Name, Id string }{Name: process, Id: id}
+
+	r.post("supervisor.getForgroundStdout", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+			if reply.LogData == "<string></string>" {
+				reply.LogData = ""
+			}
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) Restart() (reply struct{ Success bool }, err error) {
+	ins := struct{}{}
+	r.post("supervisor.restart", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) AddProcessGroup(group string) (reply struct{ Success bool }, err error) {
+	ins := struct {
+		Name string
+	}{
+		Name: group,
+	}
+	r.post("supervisor.addProcessGroup", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) RemoveProcessGroup(group string) (reply struct{ Success bool }, err error) {
+	ins := struct {
+		Name string
+	}{
+		Name: group,
+	}
+	r.post("supervisor.removeProcessGroup", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) GetSupervisordPID() (reply struct{ Pid int }, err error) {
+	ins := struct {
+	}{}
+	r.post("supervisor.getPID", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
+func (r *XMLRPCClient) UploadConfig(configData string, persist bool, start bool) (reply struct{ Success bool }, err error) {
+	ins := struct {
+		ConfigData string
+		Persist    bool
+		Start      bool
+	}{
+		ConfigData: configData,
+		Persist:    persist,
+		Start:      start,
+	}
+	r.post("supervisor.uploadConfig", &ins, func(body io.ReadCloser, procError error) {
 		err = procError
 		if err == nil {
 			err = xml.DecodeClientResponse(body, &reply)

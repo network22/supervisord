@@ -6,6 +6,8 @@ import (
 	"container/list"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,11 +52,20 @@ func (be *BaseEvent) GetType() string {
 }
 
 // EventListenerManager manage the event listeners
+//
+// The listener tables are copy-on-write: EmitEvent reads the current table
+// without locking, while register and unregister build a new table and swap
+// it in with a compare-and-swap. A published table is never modified.
 type EventListenerManager struct {
+	table atomic.Pointer[eventListenerTable]
+}
+
+// eventListenerTable is an immutable snapshot of the registered listeners.
+type eventListenerTable struct {
 	// mapping between the event listener name and the listener
 	namedListeners map[string]*EventListener
 	// mapping between the event name and the event listeners
-	eventListeners map[string]map[*EventListener]bool
+	eventListeners map[string][]*EventListener
 }
 
 // EventPoolSerial manage the event serial generation
@@ -89,6 +100,7 @@ type EventListener struct {
 	stdin      *bufio.Reader
 	stdout     io.Writer
 	bufferSize int
+	stopped    bool
 }
 
 // NewEventListener creates NewEventListener object
@@ -110,11 +122,14 @@ func NewEventListener(pool string,
 
 func (el *EventListener) getFirstEvent() ([]byte, bool) {
 	el.cond.L.Lock()
-
 	defer el.cond.L.Unlock()
 
-	for el.events.Len() <= 0 {
+	for el.events.Len() <= 0 && !el.stopped {
 		el.cond.Wait()
+	}
+
+	if el.stopped {
+		return nil, false
 	}
 
 	if el.events.Len() > 0 {
@@ -124,6 +139,14 @@ func (el *EventListener) getFirstEvent() ([]byte, bool) {
 		return b, ok
 	}
 	return nil, false
+}
+
+// stop signals the event listener goroutine to exit.
+func (el *EventListener) stop() {
+	el.cond.L.Lock()
+	el.stopped = true
+	el.cond.Signal()
+	el.cond.L.Unlock()
 }
 
 func (el *EventListener) removeFirstEvent() {
@@ -141,30 +164,33 @@ func (el *EventListener) start() {
 			err := el.waitForReady()
 			if err != nil {
 				log.WithFields(log.Fields{"eventListener": el.pool}).Warn("fail to read from event listener, the event listener may exit")
-				break
+				return
 			}
 			for {
-				if b, ok := el.getFirstEvent(); ok {
-					_, err := el.stdout.Write(b)
-					if err != nil {
-						log.WithFields(log.Fields{"eventListener": el.pool}).Warn("fail to send event")
-						break
-					}
-					result, err := el.readResult()
-					if err != nil {
-						log.WithFields(log.Fields{"eventListener": el.pool}).Warn("fail to read result")
-						break
-					}
-					if result == "OK" { // remove the event if succeed
-						log.WithFields(log.Fields{"eventListener": el.pool}).Info("succeed to send the event")
-						el.removeFirstEvent()
-						break
-					} else if result == "FAIL" {
-						log.WithFields(log.Fields{"eventListener": el.pool}).Warn("fail to send the event")
-						break
-					} else {
-						log.WithFields(log.Fields{"eventListener": el.pool, "result": result}).Warn("unknown result from listener")
-					}
+				b, ok := el.getFirstEvent()
+				if !ok {
+					// stop() was called; exit the goroutine
+					return
+				}
+				_, err := el.stdout.Write(b)
+				if err != nil {
+					log.WithFields(log.Fields{"eventListener": el.pool}).Warn("fail to send event")
+					break
+				}
+				result, err := el.readResult()
+				if err != nil {
+					log.WithFields(log.Fields{"eventListener": el.pool}).Warn("fail to read result")
+					break
+				}
+				if result == "OK" { // remove the event if succeed
+					log.WithFields(log.Fields{"eventListener": el.pool}).Info("succeed to send the event")
+					el.removeFirstEvent()
+					break
+				} else if result == "FAIL" {
+					log.WithFields(log.Fields{"eventListener": el.pool}).Warn("fail to send the event")
+					break
+				} else {
+					log.WithFields(log.Fields{"eventListener": el.pool, "result": result}).Warn("unknown result from listener")
 				}
 			}
 		}
@@ -319,15 +345,27 @@ func nextEventSerial() uint64 {
 
 // NewEventListenerManager creates EventListenerManager object
 func NewEventListenerManager() *EventListenerManager {
-	return &EventListenerManager{namedListeners: make(map[string]*EventListener),
-		eventListeners: make(map[string]map[*EventListener]bool)}
+	em := &EventListenerManager{}
+	em.table.Store(&eventListenerTable{namedListeners: map[string]*EventListener{},
+		eventListeners: map[string][]*EventListener{}})
+	return em
+}
+
+// clone returns a copy of the table that the caller may modify before
+// publishing it. The listener slices are shared, so replace them, never
+// change them in place.
+func (t *eventListenerTable) clone() *eventListenerTable {
+	c := &eventListenerTable{namedListeners: make(map[string]*EventListener, len(t.namedListeners)),
+		eventListeners: make(map[string][]*EventListener, len(t.eventListeners))}
+	maps.Copy(c.namedListeners, t.namedListeners)
+	maps.Copy(c.eventListeners, t.eventListeners)
+	return c
 }
 
 func (em *EventListenerManager) registerEventListener(eventListenerName string,
 	events []string,
 	listener *EventListener) {
 
-	em.namedListeners[eventListenerName] = listener
 	allEvents := make(map[string]bool)
 	for _, event := range events {
 		for k, values := range eventTypeDerives {
@@ -342,12 +380,21 @@ func (em *EventListenerManager) registerEventListener(eventListenerName string,
 			}
 		}
 	}
+	for {
+		old := em.table.Load()
+		next := old.clone()
+		next.namedListeners[eventListenerName] = listener
+		for event := range allEvents {
+			if !slices.Contains(next.eventListeners[event], listener) {
+				next.eventListeners[event] = append(slices.Clip(next.eventListeners[event]), listener)
+			}
+		}
+		if em.table.CompareAndSwap(old, next) {
+			break
+		}
+	}
 	for event := range allEvents {
 		log.WithFields(log.Fields{"eventListener": eventListenerName, "event": event}).Info("register event listener")
-		if _, ok := em.eventListeners[event]; !ok {
-			em.eventListeners[event] = make(map[*EventListener]bool)
-		}
-		em.eventListeners[event][listener] = true
 	}
 }
 
@@ -359,19 +406,39 @@ func RegisterEventListener(eventListenerName string,
 }
 
 func (em *EventListenerManager) unregisterEventListener(eventListenerName string) *EventListener {
-	listener, ok := em.namedListeners[eventListenerName]
-	if ok {
-		delete(em.namedListeners, eventListenerName)
-		for event, listeners := range em.eventListeners {
-			if _, ok = listeners[listener]; ok {
-				log.WithFields(log.Fields{"eventListener": eventListenerName, "event": event}).Info("unregister event listener")
-			}
-
-			delete(listeners, listener)
+	var listener *EventListener
+	var removedFrom []string
+	for {
+		old := em.table.Load()
+		var ok bool
+		listener, ok = old.namedListeners[eventListenerName]
+		if !ok {
+			return nil
 		}
-		return listener
+		next := old.clone()
+		delete(next.namedListeners, eventListenerName)
+		removedFrom = removedFrom[:0]
+		for event, listeners := range old.eventListeners {
+			if !slices.Contains(listeners, listener) {
+				continue
+			}
+			removedFrom = append(removedFrom, event)
+			remaining := slices.DeleteFunc(slices.Clone(listeners), func(l *EventListener) bool { return l == listener })
+			if len(remaining) == 0 {
+				delete(next.eventListeners, event)
+			} else {
+				next.eventListeners[event] = remaining
+			}
+		}
+		if em.table.CompareAndSwap(old, next) {
+			break
+		}
 	}
-	return nil
+	for _, event := range removedFrom {
+		log.WithFields(log.Fields{"eventListener": eventListenerName, "event": event}).Info("unregister event listener")
+	}
+	listener.stop()
+	return listener
 }
 
 // UnregisterEventListener unregisters event listener by its name
@@ -381,10 +448,10 @@ func UnregisterEventListener(eventListenerName string) *EventListener {
 
 // EmitEvent emits event to all listeners managed by this manager
 func (em *EventListenerManager) EmitEvent(event Event) {
-	listeners, ok := em.eventListeners[event.GetType()]
-	if ok {
+	listeners := em.table.Load().eventListeners[event.GetType()]
+	if len(listeners) > 0 {
 		log.WithFields(log.Fields{"event": event.GetType()}).Info("process event")
-		for listener := range listeners {
+		for _, listener := range listeners {
 			log.WithFields(log.Fields{"eventListener": listener.pool, "event": event.GetType()}).Info("receive event on listener")
 			listener.HandleEvent(event)
 		}
@@ -730,13 +797,6 @@ func (s *SupervisorStateChangeEvent) GetBody() string {
 func CreateSupervisorStateChangeRunning() *SupervisorStateChangeEvent {
 	r := &SupervisorStateChangeEvent{}
 	r.eventType = "SUPERVISOR_STATE_CHANGE_RUNNING"
-	r.serial = nextEventSerial()
-	return r
-}
-
-func createSupervisorStateChangeStopping() *SupervisorStateChangeEvent {
-	r := &SupervisorStateChangeEvent{}
-	r.eventType = "SUPERVISOR_STATE_CHANGE_STOPPING"
 	r.serial = nextEventSerial()
 	return r
 }
